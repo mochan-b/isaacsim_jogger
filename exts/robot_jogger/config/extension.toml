@@ -1,0 +1,20 @@
+[package]
+version = "0.1.0"
+category = "Simulation"
+title = "Robot Jogger"
+description = "Interactive robot jogging by dragging an end-effector ball"
+authors = ["Your Name"]
+repository = ""
+keywords = ["robot", "jogging", "ik", "manipulation"]
+
+[dependencies]
+"omni.isaac.core" = {}
+"omni.isaac.manipulators" = {}
+"omni.isaac.ui" = {}
+"omni.kit.viewport.utility" = {}
+"omni.ui" = {}
+"omni.usd" = {}
+"omni.kit.commands" = {}
+
+[[python.module]]
+name = "robot_jogger"
