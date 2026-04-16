@@ -29,7 +29,7 @@ An interactive robot jogging extension that allows you to move a robot by manipu
 1. Load a robot into your scene (e.g., Franka, UR10, etc.)
 
 2. Open the Robot Jogger window:
-   - Menu: `Isaac Examples > Manipulation > Robot Jogger`
+   - Menu: `Tools > Robotics > Robot Jogger`
 
 3. Configure robot paths:
    - **Robot Path**: USD path to your robot (e.g., `/World/Franka`)

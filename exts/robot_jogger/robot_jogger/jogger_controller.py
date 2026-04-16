@@ -8,7 +8,7 @@ import carb
 import carb.input
 import omni.appwindow
 import omni.timeline
-from pxr import Gf, Usd, UsdGeom, UsdPhysics, Sdf
+from pxr import Gf, Usd, UsdGeom, UsdPhysics, UsdShade, Sdf
 from omni.isaac.core.utils.stage import get_current_stage
 from omni.isaac.core.utils.prims import get_prim_at_path, delete_prim
 from omni.isaac.core.articulations import Articulation
@@ -38,6 +38,11 @@ _GLOBAL_IK_ROT_TRIGGER = 0.45     # rad — switch to full IK when orientation j
 _GLOBAL_IK_POS_RELEASE = 0.035    # m   — hand back to local DLS once position is near the goal
 _GLOBAL_IK_ROT_RELEASE = 0.16     # rad — hand back once orientation is near enough
 _GLOBAL_IK_RETRY_INTERVAL = 0.12  # s   — refresh the full IK target while the user keeps moving the ball
+_MIN_BALL_TRANSPARENCY = 0.01
+_MAX_BALL_TRANSPARENCY = 0.95
+_DEFAULT_BALL_COLOR = (1.0, 0.5, 0.0)
+_DEFAULT_BALL_SHAPE = "sphere"
+_BALL_SHAPES = ("sphere", "cube", "cone", "disc", "flat_arrow")
 
 
 def _normalize_quat(quat: np.ndarray) -> np.ndarray:
@@ -133,15 +138,33 @@ class JoggerController:
     _STATE_CALIBRATING = "calibrating"
     _STATE_READY       = "ready"
 
-    def __init__(self, robot_prim_path: str, end_effector_path: str = "", ball_size: float = 0.05):
+    def __init__(
+        self,
+        robot_prim_path: str,
+        end_effector_path: str = "",
+        ball_size: float = 0.05,
+        ball_transparency: float = 0.3,
+        ball_color=None,
+        ball_shape: str = _DEFAULT_BALL_SHAPE,
+        instance_id: str = "",
+    ):
         self._robot_prim_path   = robot_prim_path
         self._end_effector_path = end_effector_path
         self._ball_size         = ball_size
+        self._ball_transparency = ball_transparency
+        self._ball_color        = self._sanitize_ball_color(ball_color)
+        self._ball_shape        = self._sanitize_ball_shape(ball_shape)
         self._enabled           = False
 
-        # Ball lives at scene root so world-space coordinates work directly.
+        # Marker lives at scene root so world-space coordinates work directly.
         # Placing it as a child of the robot would require local→world conversion.
-        self._ball_path = "/World/jogger_ball"
+        # instance_id makes paths unique so multiple controllers can coexist.
+        _suffix = f"_{instance_id}" if instance_id else ""
+        self._ball_path = f"/World/jogger{_suffix}"
+        self._ball_material_root_path = f"/World/jogger_materials{_suffix}"
+        self._ball_opacity_inputs = []
+        self._ball_color_inputs = []
+        self._ball_visual_prims = {}
 
         self._robot = None
         self._stage = get_current_stage()
@@ -266,28 +289,50 @@ class JoggerController:
         return None
 
     def _create_ball(self):
-        # Also remove any ball left over from the old child-of-robot path so the
-        # user doesn't see a second ball that follows the robot.
-        legacy_path = f"{self._robot_prim_path}/jogger_ball"
-        if legacy_path != self._ball_path and self._stage.GetPrimAtPath(legacy_path):
-            delete_prim(legacy_path)
+        # Remove old marker paths so the user doesn't see duplicates.
+        for legacy_path in (
+            "/World/jogger_ball",
+            "/World/jogger_ball_materials",
+            f"{self._robot_prim_path}/jogger_ball",
+        ):
+            if legacy_path != self._ball_path and self._stage.GetPrimAtPath(legacy_path):
+                delete_prim(legacy_path)
 
         if self._stage.GetPrimAtPath(self._ball_path):
             delete_prim(self._ball_path)
+        if self._stage.GetPrimAtPath(self._ball_material_root_path):
+            delete_prim(self._ball_material_root_path)
 
-        sphere = UsdGeom.Sphere.Define(self._stage, self._ball_path)
-        sphere.CreateRadiusAttr(self._ball_size)
-        sphere.CreateDisplayColorAttr([(1.0, 0.5, 0.0)])
-        sphere.GetPrim().CreateAttribute(
-            "primvars:displayOpacity", Sdf.ValueTypeNames.FloatArray
-        ).Set([0.7])
+        self._ball_opacity_inputs = []
+        self._ball_color_inputs = []
+        self._ball_visual_prims = {}
+        opacity = self._ball_opacity()
+        UsdGeom.Scope.Define(self._stage, self._ball_material_root_path)
+        marker_root = UsdGeom.Xform.Define(self._stage, self._ball_path)
+        self._ball_prim = marker_root.GetPrim()
+        UsdGeom.Xform.Define(self._stage, f"{self._ball_path}/visuals")
+        for shape in _BALL_SHAPES:
+            visual_prim = self._create_ball_visual(f"{self._ball_path}/visuals/{shape}", shape)
+            self._ball_visual_prims[shape] = visual_prim
+            self._set_prim_display_color(visual_prim, self._ball_color)
+            self._set_prim_display_opacity(visual_prim, opacity)
+            self._set_prim_visibility(visual_prim, shape == self._ball_shape)
+            self._bind_preview_material(
+                visual_prim,
+                self._create_preview_material(
+                    f"ball_{shape}",
+                    self._ball_color,
+                    opacity,
+                    track_color=True,
+                ),
+            )
 
         # No physics APIs — the ball is a purely visual target marker.
         # Applying CollisionAPI makes it a static physics collider, and the
         # physics engine then owns its transform and overrides our per-step
         # translate updates, causing the snapping.
 
-        xformable = UsdGeom.Xformable(sphere.GetPrim())
+        xformable = UsdGeom.Xformable(self._ball_prim)
         self._translate_op = xformable.AddTranslateOp()
         self._translate_op.Set(Gf.Vec3d(0.0, 0.0, 0.0))
         self._orient_op = xformable.AddOrientOp()
@@ -305,12 +350,16 @@ class JoggerController:
             axis.CreateRadiusAttr(axis_radius)
             axis.CreateHeightAttr(axis_length)
             axis.CreateDisplayColorAttr([color])
+            self._set_prim_display_opacity(axis.GetPrim(), opacity)
+            self._bind_preview_material(
+                axis.GetPrim(),
+                self._create_preview_material(axis_name, color, opacity),
+            )
             axis_xf = UsdGeom.Xformable(axis.GetPrim())
             axis_xf.AddTranslateOp().Set(offset)
             axis_xf.AddOrientOp().Set(orient)
 
-        self._ball_prim = sphere.GetPrim()
-        carb.log_info(f"Jogger ball created at: {self._ball_path}")
+        carb.log_info(f"Jogger marker created at: {self._ball_path}")
 
     # ------------------------------------------------------------------
     # Enable / Disable
@@ -379,7 +428,7 @@ class JoggerController:
         if self._use_sim_jacobian:
             carb.log_info("Jogger enabled — using articulation Jacobian, ready to jog")
         else:
-            carb.log_info("Jogger enabled — calibrating Jacobian, then hold Ctrl+drag to jog")
+            carb.log_info("Jogger enabled — calibrating Jacobian, then move the marker to jog")
 
     def disable(self):
         self._enabled     = False
@@ -416,9 +465,151 @@ class JoggerController:
         return self._enabled
 
     def set_ball_size(self, size: float):
-        self._ball_size = size
+        self._ball_size = float(size)
         if self._ball_prim:
-            UsdGeom.Sphere(self._ball_prim).GetRadiusAttr().Set(size)
+            self._recreate_ball_preserving_pose()
+
+    def set_ball_shape(self, shape: str):
+        shape = self._sanitize_ball_shape(shape)
+        if shape == self._ball_shape:
+            return
+        self._ball_shape = shape
+        if self._ball_prim:
+            self._apply_ball_shape()
+
+    def set_ball_transparency(self, transparency: float):
+        self._ball_transparency = float(np.clip(transparency, _MIN_BALL_TRANSPARENCY, _MAX_BALL_TRANSPARENCY))
+        if self._ball_prim:
+            self._apply_ball_opacity(self._ball_opacity())
+
+    def set_ball_color(self, color):
+        self._ball_color = self._sanitize_ball_color(color)
+        if self._ball_prim:
+            self._apply_ball_color()
+
+    def _sanitize_ball_color(self, color):
+        if color is None:
+            color = _DEFAULT_BALL_COLOR
+        return tuple(float(value) for value in np.clip(np.array(color[:3], dtype=float), 0.0, 1.0))
+
+    def _sanitize_ball_shape(self, shape: str):
+        shape = str(shape or _DEFAULT_BALL_SHAPE).strip().lower()
+        return shape if shape in _BALL_SHAPES else _DEFAULT_BALL_SHAPE
+
+    def _recreate_ball_preserving_pose(self):
+        position, orientation = self._get_ball_pose()
+        if position is None and self._target_position is not None:
+            position = self._target_position.copy()
+        if orientation is None and self._target_orientation is not None:
+            orientation = self._target_orientation.copy()
+
+        self._create_ball()
+        if position is not None and orientation is not None:
+            self._move_ball(position, orientation)
+
+    def _ball_opacity(self):
+        transparency = float(np.clip(self._ball_transparency, _MIN_BALL_TRANSPARENCY, _MAX_BALL_TRANSPARENCY))
+        return 1.0 - transparency
+
+    def _create_ball_visual(self, prim_path: str, shape: str = None):
+        shape = self._sanitize_ball_shape(shape or self._ball_shape)
+        size = float(self._ball_size)
+        if shape == "cube":
+            cube = UsdGeom.Cube.Define(self._stage, prim_path)
+            cube.CreateSizeAttr(size * 1.6)
+            return cube.GetPrim()
+
+        if shape == "cone":
+            cone = UsdGeom.Cone.Define(self._stage, prim_path)
+            cone.CreateRadiusAttr(size)
+            cone.CreateHeightAttr(size * 1.8)
+            return cone.GetPrim()
+
+        if shape == "disc":
+            disc = UsdGeom.Cylinder.Define(self._stage, prim_path)
+            disc.CreateRadiusAttr(size)
+            disc.CreateHeightAttr(max(size * 0.12, 0.003))
+            return disc.GetPrim()
+
+        if shape == "flat_arrow":
+            arrow = UsdGeom.Mesh.Define(self._stage, prim_path)
+            arrow.CreatePointsAttr(
+                [
+                    Gf.Vec3f(0.0, 0.0, size * 1.35),
+                    Gf.Vec3f(size * 0.75, 0.0, -size * 0.85),
+                    Gf.Vec3f(-size * 0.75, 0.0, -size * 0.85),
+                ]
+            )
+            arrow.CreateFaceVertexCountsAttr([3])
+            arrow.CreateFaceVertexIndicesAttr([0, 1, 2])
+            arrow.CreateDoubleSidedAttr(True)
+            return arrow.GetPrim()
+
+        sphere = UsdGeom.Sphere.Define(self._stage, prim_path)
+        sphere.CreateRadiusAttr(size)
+        return sphere.GetPrim()
+
+    def _set_prim_display_color(self, prim, color):
+        gprim = UsdGeom.Gprim(prim)
+        attr = gprim.GetDisplayColorAttr()
+        if not attr:
+            attr = gprim.CreateDisplayColorAttr()
+        attr.Set([color])
+
+    def _set_prim_visibility(self, prim, visible: bool):
+        imageable = UsdGeom.Imageable(prim)
+        imageable.GetVisibilityAttr().Set(
+            UsdGeom.Tokens.inherited if visible else UsdGeom.Tokens.invisible
+        )
+
+    def _set_prim_display_opacity(self, prim, opacity: float):
+        attr = prim.GetAttribute("primvars:displayOpacity")
+        if not attr:
+            attr = prim.CreateAttribute("primvars:displayOpacity", Sdf.ValueTypeNames.FloatArray)
+        attr.Set([float(np.clip(opacity, 0.05, 1.0))])
+
+    def _create_preview_material(self, name: str, color, opacity: float, track_color: bool = False):
+        material_path = f"{self._ball_material_root_path}/{name}"
+        shader_path = f"{material_path}/shader"
+        material = UsdShade.Material.Define(self._stage, material_path)
+        shader = UsdShade.Shader.Define(self._stage, shader_path)
+        shader.CreateIdAttr("UsdPreviewSurface")
+        color_input = shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Float3)
+        color_input.Set(Gf.Vec3f(*color))
+        if track_color:
+            self._ball_color_inputs.append(color_input)
+        shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.35)
+        opacity_input = shader.CreateInput("opacity", Sdf.ValueTypeNames.Float)
+        opacity_input.Set(float(np.clip(opacity, 0.05, 1.0)))
+        material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
+        self._ball_opacity_inputs.append(opacity_input)
+        return material
+
+    def _bind_preview_material(self, prim, material):
+        UsdShade.MaterialBindingAPI.Apply(prim).Bind(
+            material,
+            UsdShade.Tokens.weakerThanDescendants,
+        )
+
+    def _apply_ball_opacity(self, opacity: float):
+        opacity = float(np.clip(opacity, 0.05, 1.0))
+        for opacity_input in self._ball_opacity_inputs:
+            opacity_input.Set(opacity)
+
+        if self._ball_prim:
+            for prim in Usd.PrimRange(self._ball_prim):
+                if prim.IsA(UsdGeom.Gprim):
+                    self._set_prim_display_opacity(prim, opacity)
+
+    def _apply_ball_color(self):
+        for color_input in self._ball_color_inputs:
+            color_input.Set(Gf.Vec3f(*self._ball_color))
+        for visual_prim in self._ball_visual_prims.values():
+            self._set_prim_display_color(visual_prim, self._ball_color)
+
+    def _apply_ball_shape(self):
+        for shape, visual_prim in self._ball_visual_prims.items():
+            self._set_prim_visibility(visual_prim, shape == self._ball_shape)
 
     def _configure_solver(self):
         self._joint_lower_limits = None
@@ -675,6 +866,20 @@ class JoggerController:
         prim = stage.GetPrimAtPath(self._ball_path)
         if not prim or not prim.IsValid():
             return None, None
+
+        visual_prim = self._ball_visual_prims.get(self._ball_shape)
+        if visual_prim and visual_prim.IsValid():
+            visual_xform = UsdGeom.Xformable(visual_prim)
+            if visual_xform.GetOrderedXformOps():
+                position, orientation = self._get_pose_from_prim(visual_prim)
+                if position is not None and orientation is not None:
+                    visual_xform.ClearXformOpOrder()
+                    self._move_ball(position, orientation)
+                    return position, orientation
+
+        return self._get_pose_from_prim(prim)
+
+    def _get_pose_from_prim(self, prim):
         transform = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(0)
         translation = transform.ExtractTranslation()
         quat = rot_matrices_to_quats(np.array([transform.ExtractRotationMatrix()]))[0]
@@ -1205,4 +1410,9 @@ class JoggerController:
         if self._ball_prim:
             delete_prim(self._ball_path)
             self._ball_prim = None
+            self._ball_visual_prims = {}
+        if self._stage and self._stage.GetPrimAtPath(self._ball_material_root_path):
+            delete_prim(self._ball_material_root_path)
+        self._ball_opacity_inputs = []
+        self._ball_color_inputs = []
         self._robot = None

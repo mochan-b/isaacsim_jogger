@@ -7,7 +7,7 @@ import omni.ext
 import omni.ui as ui
 import weakref
 from omni.isaac.ui.menu import make_menu_item_description
-from omni.kit.menu.utils import add_menu_items, remove_menu_items
+from omni.kit.menu.utils import MenuItemDescription, add_menu_items, remove_menu_items
 from .jogger_widget import RobotJoggerWidget
 
 
@@ -15,7 +15,8 @@ class RobotJoggerExtension(omni.ext.IExt):
     """Extension that enables robot jogging via draggable end-effector ball"""
 
     WINDOW_NAME = "Robot Jogger"
-    MENU_PATH = "Isaac Examples/Manipulation/Robot Jogger"
+    MENU_ROOT = "Tools"
+    MENU_ROBOTICS = "Robotics"
 
     def on_startup(self, ext_id: str):
         """Called when the extension is started"""
@@ -27,11 +28,15 @@ class RobotJoggerExtension(omni.ext.IExt):
         self_ref = weakref.ref(self)
 
         # Create menu item
+        jogger_menu_item = make_menu_item_description(
+            self._ext_id,
+            self.WINDOW_NAME,
+            lambda: RobotJoggerExtension._on_menu_click_weak(self_ref)
+        )
         self._menu_items = [
-            make_menu_item_description(
-                self._ext_id,
-                "Robot Jogger",
-                lambda: RobotJoggerExtension._on_menu_click_weak(self_ref)
+            MenuItemDescription(
+                name=self.MENU_ROBOTICS,
+                sub_menu=[jogger_menu_item],
             )
         ]
 
@@ -39,7 +44,7 @@ class RobotJoggerExtension(omni.ext.IExt):
         # builds successfully so failed startup cannot leave a stale action.
         try:
             self._build_window()
-            add_menu_items(self._menu_items, "Isaac/Manipulation")
+            add_menu_items(self._menu_items, self.MENU_ROOT)
         except Exception:
             self._destroy_window()
             self._menu_items = None
@@ -77,7 +82,7 @@ class RobotJoggerExtension(omni.ext.IExt):
         self._destroy_window()
 
         if self._menu_items:
-            remove_menu_items(self._menu_items, "Isaac/Manipulation")
+            remove_menu_items(self._menu_items, self.MENU_ROOT)
             self._menu_items = None
 
     def _destroy_window(self):
