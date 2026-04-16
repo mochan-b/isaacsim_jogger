@@ -6,7 +6,6 @@ Main UI and logic for interactive robot jogging — supports multiple robots.
 import os
 import omni.ui as ui
 import omni.kit.app
-import omni.timeline
 import omni.usd
 from omni.isaac.ui.ui_utils import btn_builder, state_btn_builder
 import carb
@@ -78,6 +77,9 @@ class RobotJoggerPanel:
             idx = 0
         self._default_color = _PANEL_DEFAULT_COLORS[idx]
 
+        self._jog_mode_combo = None
+        self._jog_mode_model = None
+
         self._use_selected_robot_icon = self._get_use_selected_robot_icon()
 
     # ------------------------------------------------------------------
@@ -121,6 +123,18 @@ class RobotJoggerPanel:
                             b_text="Disable Jogging",
                             on_clicked_fn=lambda a: self._on_toggle_jogging(a),
                         )
+
+                    with ui.HStack(spacing=5):
+                        ui.Label("Jog Mode:", width=100)
+                        self._jog_mode_combo = ui.ComboBox(
+                            0,
+                            "Simulation (requires Play)",
+                            "Kinematic (no Play needed)",
+                            width=ui.Fraction(1),
+                            height=20,
+                            alignment=ui.Alignment.LEFT_CENTER,
+                        )
+                        self._jog_mode_model = self._jog_mode_combo.model
 
                     with ui.HStack(spacing=5):
                         ui.Label("Marker Size:", width=100)
@@ -438,14 +452,23 @@ class RobotJoggerPanel:
     # Jogging controls
     # ------------------------------------------------------------------
 
+    def _is_kinematic_mode(self) -> bool:
+        if self._jog_mode_model is None:
+            return False
+        return self._jog_mode_model.get_item_value_model().get_value_as_int() == 1
+
     def _on_toggle_jogging(self, enabled):
         if self._jogger_controller is None:
             self._update_status("Error: Load robot first", error=True)
             return False
         try:
             if enabled:
-                self._jogger_controller.enable()
-                self._update_status("Jogging enabled - Move the marker with the viewport gizmos")
+                kinematic = self._is_kinematic_mode()
+                self._jogger_controller.enable(kinematic=kinematic)
+                if kinematic:
+                    self._update_status("Kinematic jogging enabled — Move the marker with the viewport gizmos")
+                else:
+                    self._update_status("Jogging enabled - Move the marker with the viewport gizmos")
             else:
                 self._jogger_controller.disable()
                 self._update_status("Jogging disabled")
@@ -541,7 +564,9 @@ class RobotJoggerWidget:
                         "2. For each robot panel: select the prim and click S, or type the path\n"
                         "3. Choose the end effector from the dropdown\n"
                         "4. Click 'Load Robot'\n"
-                        "5. Press Play in Isaac Sim\n"
+                        "5. Select Jog Mode:\n"
+                        "   • Simulation — press Play first, then Enable Jogging\n"
+                        "   • Kinematic — Enable Jogging without pressing Play; pose is saved on disable\n"
                         "6. Click 'Enable Jogging'\n"
                         "7. Move or rotate each marker with the viewport gizmos\n"
                         "8. Use '+ Add Robot' to add more; '✕ Remove' to remove one",
@@ -604,8 +629,6 @@ class RobotJoggerWidget:
     # ------------------------------------------------------------------
 
     def _on_app_step(self, event):
-        if not omni.timeline.get_timeline_interface().is_playing():
-            return
         dt = 0.0
         if hasattr(event, "payload") and isinstance(event.payload, dict):
             dt = float(event.payload.get("dt", 0.0) or 0.0)

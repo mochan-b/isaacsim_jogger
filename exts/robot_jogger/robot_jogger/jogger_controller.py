@@ -122,6 +122,18 @@ def _quat_to_rot_matrix(quat: np.ndarray) -> np.ndarray:
     )
 
 
+def _skew(vector: np.ndarray) -> np.ndarray:
+    x, y, z = np.array(vector, dtype=float)
+    return np.array(
+        [
+            [0.0, -z, y],
+            [z, 0.0, -x],
+            [-y, x, 0.0],
+        ],
+        dtype=float,
+    )
+
+
 def _orientation_error(current_quat: np.ndarray, target_quat: np.ndarray) -> np.ndarray:
     quat_error = _quat_multiply(target_quat, _quat_conjugate(current_quat))
     return _quat_to_rotvec(quat_error)
@@ -173,6 +185,8 @@ class JoggerController:
         self._joint_upper_limits = None
         self._ee_body_name = None
         self._ee_pose_path = None
+        self._ee_body_to_tool_pos = None
+        self._ee_body_to_tool_quat = None
         self._ee_jacobian_index = None
         self._use_sim_jacobian = False
         self._lula_solver = None
@@ -184,6 +198,15 @@ class JoggerController:
         self._lula_settle_pending = False
         self._lula_time_since_attempt = 0.0
         self._lula_retarget_time_since_attempt = _GLOBAL_IK_RETRY_INTERVAL
+
+        # Kinematic (no-Play) mode state
+        self._kinematic_mode = False
+        self._physx_iface = None
+        self._physx_sim_view = None   # omni.physics.tensors simulation view for tensor API
+        self._physx_started_by_us = False
+        self._sim_elapsed_time = 0.0
+        self._deferred_kinematic_init = False      # True when robot init must wait for first update()
+        self._deferred_kinematic_init_frames = 0  # frames attempted so far
 
         # Drag state
         self._is_dragging            = False
@@ -259,21 +282,83 @@ class JoggerController:
                 if "link_names" in str(exc):
                     raise RuntimeError(
                         f"Articulation metadata is not ready for '{self._articulation_prim_path}'. "
-                        "Press Play and wait a moment before enabling jogging."
+                        "Wait a moment after starting jogging before enabling."
                     ) from exc
                 raise
             carb.log_info(f"Robot articulation created: {self._articulation_prim_path}")
 
         if not self._robot.handles_initialized:
+            self._initialize_robot_handles()
+
+    def _initialize_robot_handles(self):
+        """Call robot.initialize(), optionally passing the physics sim view.
+
+        Isaac's ArticulationView reads the global SimulationManager physics
+        view while initializing, so make sure that view exists in both Play
+        and kinematic-preview modes.
+        """
+        sim_view = self._physx_sim_view if self._kinematic_mode else None
+        if sim_view is None:
+            sim_view = self._ensure_simulation_manager_view()
+
+        try:
+            if sim_view is not None:
+                self._robot.initialize(physics_sim_view=sim_view)
+            else:
+                self._robot.initialize()
+        except TypeError:
+            # Some Isaac Sim versions do not accept physics_sim_view; fall back.
             try:
                 self._robot.initialize()
             except AttributeError as exc:
                 if "link_names" in str(exc):
                     raise RuntimeError(
                         f"Articulation metadata is not ready for '{self._articulation_prim_path}'. "
-                        "Press Play and wait a moment before enabling jogging."
+                        "Wait a moment after starting jogging before enabling."
                     ) from exc
                 raise
+        except AttributeError as exc:
+            if "link_names" in str(exc):
+                raise RuntimeError(
+                    f"Articulation metadata is not ready for '{self._articulation_prim_path}'. "
+                    "Wait a moment after starting jogging before enabling."
+                ) from exc
+            raise
+
+    def _ensure_simulation_manager_view(self):
+        try:
+            from isaacsim.core.simulation_manager import SimulationManager
+
+            sim_view = SimulationManager.get_physics_sim_view()
+            if sim_view is None:
+                try:
+                    SimulationManager._create_simulation_view(None)
+                except Exception as exc:
+                    carb.log_warn(f"Jogger: SimulationManager view creation failed ({exc}); trying tensor fallback")
+
+                sim_view = SimulationManager.get_physics_sim_view()
+
+            if sim_view is None:
+                import omni.physics.tensors as _tensors
+                last_error = None
+                for frontend in ("numpy", "np", "torch", "warp"):
+                    try:
+                        sim_view = _tensors.create_simulation_view(frontend)
+                        if sim_view is not None:
+                            carb.log_info(f"Jogger: created physics simulation view with '{frontend}' frontend")
+                            break
+                    except Exception as exc:
+                        last_error = exc
+                if sim_view is None:
+                    raise RuntimeError(last_error or "create_simulation_view returned None")
+                SimulationManager._physics_sim_view = sim_view
+                SimulationManager._simulation_view_created = True
+
+            sim_view.set_subspace_roots("/")
+            return sim_view
+        except Exception as exc:
+            carb.log_warn(f"Jogger: could not ensure physics simulation view ({exc})")
+            return None
 
     def _resolve_articulation_prim_path(self, robot_prim: Usd.Prim):
         for prim in Usd.PrimRange(robot_prim):
@@ -365,52 +450,65 @@ class JoggerController:
     # Enable / Disable
     # ------------------------------------------------------------------
 
-    def enable(self):
-        if not omni.timeline.get_timeline_interface().is_playing():
+    def enable(self, kinematic: bool = False):
+        self._kinematic_mode = kinematic
+
+        if not kinematic and not omni.timeline.get_timeline_interface().is_playing():
             raise RuntimeError(
-                "Simulation is not playing. Press Play in Isaac Sim, then enable jogging."
+                "Simulation is not playing. Press Play in Isaac Sim, then enable jogging.\n"
+                "Alternatively, select 'Kinematic (no Play needed)' mode to jog without Play."
             )
 
         if self._articulation_prim_path is None:
             raise RuntimeError("Robot not loaded")
 
-        self._ensure_robot_initialized()
-
-        self._configure_solver()
-
-        # First enable snaps to the current EE. Re-enabling preserves the
-        # existing target marker so toggling jogging does not move the goal.
-        if self._target_position is None or self._target_orientation is None:
-            ee_pos, ee_quat, _ = self._get_end_effector_transform()
-            if ee_pos is not None and ee_quat is not None:
-                self._target_position = ee_pos.copy()
-                self._target_orientation = ee_quat.copy()
+        if kinematic and not omni.timeline.get_timeline_interface().is_playing():
+            self._initialize_target_from_stage_pose()
+            self._start_physx_preview()
+            # Defer robot init to the first update() frame.  The PhysX tensor
+            # API (needed by Articulation.initialize()) is not ready until after
+            # one full app-update cycle following start_simulation().
+            self._deferred_kinematic_init = True
+            self._deferred_kinematic_init_frames = 0
         else:
-            ball_pos, ball_quat = self._get_ball_pose()
-            if ball_pos is not None and ball_quat is not None:
-                self._target_position = ball_pos.copy()
-                self._target_orientation = ball_quat.copy()
+            self._deferred_kinematic_init = False
+            self._ensure_robot_initialized()
+            self._configure_solver()
 
-        if self._target_position is not None and self._target_orientation is not None:
-            self._filtered_target_position = self._target_position.copy()
-            self._filtered_target_orientation = self._target_orientation.copy()
-            self._move_ball(self._target_position, self._target_orientation)
-            self._ball_sync_pending = False
-            self._holding_setpoint = False
-            self._hold_requires_orientation = True
-            self._mark_target_dirty()
+        if not self._deferred_kinematic_init:
+            # First enable snaps to the current EE. Re-enabling preserves the
+            # existing target marker so toggling jogging does not move the goal.
+            if self._target_position is None or self._target_orientation is None:
+                ee_pos, ee_quat, _ = self._get_end_effector_transform()
+                if ee_pos is not None and ee_quat is not None:
+                    self._target_position = ee_pos.copy()
+                    self._target_orientation = ee_quat.copy()
+            else:
+                ball_pos, ball_quat = self._get_ball_pose()
+                if ball_pos is not None and ball_quat is not None:
+                    self._target_position = ball_pos.copy()
+                    self._target_orientation = ball_quat.copy()
 
-        # Reset IK / calibration state
-        self._state             = self._STATE_READY if self._use_sim_jacobian else self._STATE_CALIBRATING
-        self._jacobian          = None
-        self._prev_joints       = None
-        self._prev_ee_pos       = None
-        self._calib_probe       = 0
-        self._calib_reading     = False
-        self._calib_base_joints = None
-        self._calib_base_ee     = None
-        self._calib_base_ee_quat = None
-        self._calib_jacobian    = None
+            if self._target_position is not None and self._target_orientation is not None:
+                self._filtered_target_position = self._target_position.copy()
+                self._filtered_target_orientation = self._target_orientation.copy()
+                self._move_ball(self._target_position, self._target_orientation)
+                self._ball_sync_pending = False
+                self._holding_setpoint = False
+                self._hold_requires_orientation = True
+                self._mark_target_dirty()
+
+            # Reset IK / calibration state
+            self._state             = self._STATE_READY if self._use_sim_jacobian else self._STATE_CALIBRATING
+            self._jacobian          = None
+            self._prev_joints       = None
+            self._prev_ee_pos       = None
+            self._calib_probe       = 0
+            self._calib_reading     = False
+            self._calib_base_joints = None
+            self._calib_base_ee     = None
+            self._calib_base_ee_quat = None
+            self._calib_jacobian    = None
 
         # Subscribe to input
         self._input_iface = carb.input.acquire_input_interface()
@@ -425,16 +523,41 @@ class JoggerController:
         )
 
         self._enabled = True
-        if self._use_sim_jacobian:
+        if self._deferred_kinematic_init:
+            carb.log_info("Jogger enabled (kinematic) — waiting for physics to prime, then will jog")
+        elif self._use_sim_jacobian:
             carb.log_info("Jogger enabled — using articulation Jacobian, ready to jog")
         else:
             carb.log_info("Jogger enabled — calibrating Jacobian, then move the marker to jog")
 
+    def _initialize_target_from_stage_pose(self) -> bool:
+        """Place the target at the selected EE prim using only USD transforms."""
+        pose_path = self._end_effector_path or self._articulation_prim_path or self._robot_prim_path
+        ee_pos, ee_quat, _ = self._get_prim_world_transform(pose_path)
+        if ee_pos is None or ee_quat is None:
+            return False
+
+        self._target_position = ee_pos.copy()
+        self._target_orientation = ee_quat.copy()
+        self._filtered_target_position = self._target_position.copy()
+        self._filtered_target_orientation = self._target_orientation.copy()
+        self._move_ball(self._target_position, self._target_orientation)
+        self._ball_sync_pending = False
+        self._holding_setpoint = False
+        self._hold_requires_orientation = True
+        self._mark_target_dirty()
+        return True
+
     def disable(self):
+        self._bake_and_stop_physx_preview()
+        self._deferred_kinematic_init = False
+        self._deferred_kinematic_init_frames = 0
+
         self._enabled     = False
         self._is_dragging = False
         self._ctrl_held   = False
         self._last_mouse_pos = None
+        self._target_position = None
         self._filtered_target_position = None
         self._target_orientation = None
         self._filtered_target_orientation = None
@@ -463,6 +586,220 @@ class JoggerController:
 
     def is_enabled(self):
         return self._enabled
+
+    # ------------------------------------------------------------------
+    # Kinematic (no-Play) physics helpers
+    # ------------------------------------------------------------------
+
+    def _start_physx_preview(self):
+        """Start the PhysX simulation engine without pressing Play.
+
+        Sets _physx_started_by_us so we know to bake and stop later.
+        Raises RuntimeError when omni.physx is unavailable.
+        """
+        try:
+            import omni.physx as _omni_physx
+            from isaacsim.core.simulation_manager import SimulationManager
+
+            self._physx_iface = _omni_physx.acquire_physx_interface()
+            SimulationManager.initialize_physics()
+            if not self._physx_iface.is_running():
+                self._physx_iface.start_simulation()
+
+            # Take one priming step so the physics tensor API becomes ready.
+            # omni.physics.tensors.create_simulation_view() returns None until
+            # at least one simulation step has been taken.
+            self._physx_iface.update_simulation(1.0 / 120.0, 0.0)
+            self._sim_elapsed_time = 1.0 / 120.0
+
+            self._physx_sim_view = self._ensure_simulation_manager_view()
+
+            self._physx_started_by_us = True
+            carb.log_info("Jogger: physics preview started (kinematic mode)")
+        except Exception as exc:
+            self._physx_iface = None
+            self._physx_sim_view = None
+            self._physx_started_by_us = False
+            raise RuntimeError(
+                f"Kinematic mode requires omni.physx (failed to acquire interface: {exc})"
+            ) from exc
+
+    def _bake_and_stop_physx_preview(self):
+        """Stop the kinematic physics preview.
+
+        Called from disable().  Safe to call even when no preview is running.
+        If the timeline is already playing (user pressed Play while kinematic
+        jogging) we do NOT stop the simulation — we just clear our flag.
+        """
+        if not self._physx_started_by_us or self._physx_iface is None:
+            return
+
+        is_playing = omni.timeline.get_timeline_interface().is_playing()
+
+        if not is_playing:
+            saved_joint_positions = None
+            if self._robot and self._robot.handles_initialized:
+                try:
+                    saved_joint_positions = self._robot.get_joint_positions()
+                except Exception:
+                    pass
+
+            try:
+                if hasattr(self._physx_iface, "release_physics_objects"):
+                    self._physx_iface.release_physics_objects()
+                elif hasattr(self._physx_iface, "reset_simulation"):
+                    self._physx_iface.reset_simulation()
+                try:
+                    from isaacsim.core.simulation_manager import SimulationManager
+                    SimulationManager._physics_sim_view = None
+                    SimulationManager._physics_sim_view__warp = None
+                    SimulationManager._simulation_view_created = False
+                except Exception:
+                    pass
+                carb.log_info("Jogger: physics preview released")
+            except Exception as exc:
+                carb.log_warn(f"Jogger: releasing physics preview failed ({exc})")
+
+            if saved_joint_positions is not None:
+                self._write_joint_positions_to_usd(saved_joint_positions)
+
+            # release_physics_objects invalidates the tensor articulation view.
+            # Force the next enable to create fresh handles against the new
+            # SimulationManager physics view instead of reusing dead handles.
+            self._robot = None
+
+        self._physx_started_by_us = False
+        self._physx_iface = None
+        self._physx_sim_view = None
+        self._sim_elapsed_time = 0.0
+
+    def _advance_physx(self, dt: float):
+        """Push kinematic articulation FK to USD without advancing dynamics."""
+        if self._physx_iface is None:
+            return
+        try:
+            self._sync_kinematic_transforms()
+        except Exception as exc:
+            carb.log_warn(f"Jogger: physx step failed ({exc}); disabling kinematic mode")
+            self._physx_started_by_us = False
+            self._physx_iface = None
+
+    def _sync_kinematic_transforms(self):
+        self._update_articulations_kinematic()
+        if self._physx_iface is not None and hasattr(self._physx_iface, "update_transformations"):
+            self._physx_iface.update_transformations(True, True, False, False)
+
+    # ------------------------------------------------------------------
+    # Pose persistence helpers
+    # ------------------------------------------------------------------
+
+    def _find_body_prim_path(self, body_name: str) -> str:
+        """Locate a link prim by name under the robot root."""
+        direct = f"{self._robot_prim_path}/{body_name}"
+        if self._stage.GetPrimAtPath(direct):
+            return direct
+        for prim in self._stage.Traverse():
+            if (
+                prim.GetName() == body_name
+                and prim.GetPath().pathString.startswith(f"{self._robot_prim_path}/")
+            ):
+                return prim.GetPath().pathString
+        return ""
+
+    def _write_joint_positions_to_usd(self, joint_positions: np.ndarray):
+        """Write joint drive target positions to USD joint prims.
+
+        This ensures the next Press-Play starts from the jogged configuration.
+        """
+        if joint_positions is None:
+            return
+
+        articulation_view = getattr(self._robot, "_articulation_view", None)
+        if articulation_view is None:
+            return
+        joint_names = list(getattr(articulation_view, "joint_names", []))
+
+        i = 0
+        for prim in self._stage.Traverse():
+            if i >= len(joint_positions):
+                break
+            prim_path = prim.GetPath().pathString
+            if not prim_path.startswith(f"{self._robot_prim_path}/"):
+                continue
+            type_name = prim.GetTypeName()
+            if type_name not in ("PhysicsRevoluteJoint", "PhysicsPrismaticJoint",
+                                  "RevoluteJoint", "PrismaticJoint"):
+                continue
+            joint_name = prim.GetName()
+            # Match by position in joint_names list if possible
+            if joint_names:
+                try:
+                    idx = joint_names.index(joint_name)
+                    pos_val = float(joint_positions[idx])
+                except (ValueError, IndexError):
+                    pos_val = float(joint_positions[i])
+            else:
+                pos_val = float(joint_positions[i])
+
+            is_revolute = type_name in ("PhysicsRevoluteJoint", "RevoluteJoint")
+            drive_ns = "drive:angular:physics" if is_revolute else "drive:linear:physics"
+            target_attr_name = f"{drive_ns}:targetPosition"
+            state_pos_attr_name = (
+                "state:angular:physics:position" if is_revolute else "state:linear:physics:position"
+            )
+            state_vel_attr_name = (
+                "state:angular:physics:velocity" if is_revolute else "state:linear:physics:velocity"
+            )
+            attr = prim.GetAttribute(target_attr_name)
+            value = float(np.degrees(pos_val)) if is_revolute else pos_val
+            if attr:
+                attr.Set(value)
+            state_attr = prim.GetAttribute(state_pos_attr_name)
+            if state_attr:
+                state_attr.Set(value)
+            vel_attr = prim.GetAttribute(state_vel_attr_name)
+            if vel_attr:
+                vel_attr.Set(0.0)
+            i += 1
+
+    def _apply_joint_positions(self, joint_positions: np.ndarray):
+        """Apply joint positions, teleporting in kinematic mode and driving in sim mode."""
+        if joint_positions is None:
+            return
+        joint_positions = np.array(joint_positions, dtype=float)
+        if self._kinematic_mode:
+            self._robot.set_joint_positions(joint_positions)
+            self._zero_joint_velocities(len(joint_positions))
+            self._sync_kinematic_transforms()
+            return
+        self._robot.apply_action(ArticulationAction(joint_positions=joint_positions))
+
+    def _apply_articulation_action(self, action: ArticulationAction):
+        if action is None:
+            return
+        joint_positions = getattr(action, "joint_positions", None)
+        if self._kinematic_mode and joint_positions is not None:
+            joint_positions = np.array(joint_positions, dtype=float)
+            self._robot.set_joint_positions(joint_positions)
+            self._zero_joint_velocities(len(joint_positions))
+            self._sync_kinematic_transforms()
+            return
+        self._robot.apply_action(action)
+
+    def _zero_joint_velocities(self, joint_count: int):
+        try:
+            self._robot.set_joint_velocities(np.zeros(joint_count, dtype=float))
+        except Exception:
+            pass
+
+    def _update_articulations_kinematic(self):
+        sim_view = self._physx_sim_view
+        if sim_view is None:
+            return
+        try:
+            sim_view.update_articulations_kinematic()
+        except Exception as exc:
+            carb.log_warn(f"Jogger: failed to update kinematic articulation links ({exc})")
 
     def set_ball_size(self, size: float):
         self._ball_size = float(size)
@@ -616,6 +953,8 @@ class JoggerController:
         self._joint_upper_limits = None
         self._ee_body_name = None
         self._ee_pose_path = None
+        self._ee_body_to_tool_pos = None
+        self._ee_body_to_tool_quat = None
         self._ee_jacobian_index = None
         self._use_sim_jacobian = False
         self._lula_solver = None
@@ -676,6 +1015,10 @@ class JoggerController:
         self._configure_lula_solver()
 
     def _configure_lula_solver(self):
+        if self._kinematic_mode:
+            carb.log_info("Lula settle disabled in kinematic mode; using articulation Jacobian directly")
+            return
+
         try:
             from omni.isaac.motion_generation import ArticulationKinematicsSolver, LulaKinematicsSolver
             from omni.isaac.motion_generation.interface_config_loader import (
@@ -833,11 +1176,22 @@ class JoggerController:
                 return self._end_effector_path
             prim = prim.GetParent()
 
-        carb.log_warn(
+        if body_prim:
+            self._ee_body_to_tool_pos = np.zeros(3, dtype=float)
+            self._ee_body_to_tool_quat = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
+        carb.log_info(
             f"End effector path '{self._end_effector_path}' is not attached to articulation body '{ee_body_name}'. "
-            f"Using '{body_path}' for pose tracking."
+            f"Using articulation body '{body_path}' as the live jogging frame."
         )
         return body_path if body_prim else self._end_effector_path
+
+    def _get_end_effector_body_pose(self):
+        if not self._ee_body_name:
+            return None, None, None
+        body_path = self._find_body_prim_path(self._ee_body_name)
+        if not body_path:
+            body_path = f"{self._robot_prim_path}/{self._ee_body_name}"
+        return self._get_prim_world_transform(body_path)
 
     def _get_task_jacobian(self):
         if not self._use_sim_jacobian or self._ee_jacobian_index is None:
@@ -855,7 +1209,17 @@ class JoggerController:
 
         # Isaac returns [articulation, body_without_root, spatial_row, dof].
         # Rows 0:3 are translational velocity, rows 3:6 angular velocity.
-        return np.array(jacobians[0, self._ee_jacobian_index, 0:6, :], dtype=float)
+        J = np.array(jacobians[0, self._ee_jacobian_index, 0:6, :], dtype=float)
+
+        ee_pos, _, _ = self._get_end_effector_transform()
+        body_pos, _, _ = self._get_end_effector_body_pose()
+        if ee_pos is not None and body_pos is not None:
+            offset = ee_pos - body_pos
+            if np.linalg.norm(offset) > 1e-6:
+                J = J.copy()
+                J[0:3, :] = J[0:3, :] - (_skew(offset) @ J[3:6, :])
+
+        return J
 
     def _get_ball_pose(self):
         """Read the ball world-space pose from the live USD stage."""
@@ -961,12 +1325,23 @@ class JoggerController:
         if not self._robot or not self._robot.handles_initialized:
             return None, None, None
         try:
+            if self._ee_body_to_tool_pos is not None and self._ee_body_to_tool_quat is not None:
+                body_pos, body_quat, _ = self._get_end_effector_body_pose()
+                if body_pos is not None and body_quat is not None:
+                    body_rot = _quat_to_rot_matrix(body_quat)
+                    position = body_pos + (body_rot @ self._ee_body_to_tool_pos)
+                    orientation = _quat_multiply(body_quat, self._ee_body_to_tool_quat)
+                    euler = quat_to_euler_angles(orientation) * 180.0 / np.pi
+                    return position, _normalize_quat(orientation), euler
+
+            ee_path = self._ee_pose_path or self._end_effector_path
+            if ee_path:
+                pose = self._get_prim_world_transform(ee_path)
+                if pose[0] is not None and pose[1] is not None:
+                    return pose
             if self._lula_enabled and self._lula_solver is not None:
                 local_pos, local_rot = self._lula_solver.compute_end_effector_pose()
                 return self._solver_to_world_pose(local_pos, local_rot)
-            ee_path = self._ee_pose_path or self._end_effector_path
-            if ee_path:
-                return self._get_prim_world_transform(ee_path)
         except Exception as e:
             carb.log_warn(f"Error getting end effector transform: {e}")
         return None, None, None
@@ -981,8 +1356,71 @@ class JoggerController:
     # ------------------------------------------------------------------
 
     def update(self, dt: float, ik_damping: float = 0.05, smoothing: float = 0.8):
+        try:
+            self._update_ik(dt, ik_damping, smoothing)
+        finally:
+            if self._kinematic_mode and self._physx_started_by_us:
+                self._advance_physx(dt)
+
+    def _update_ik(self, dt: float, ik_damping: float, smoothing: float):
         if not self._enabled:
             return
+
+        # Kinematic mode: robot init was deferred from enable() because the
+        # PhysX tensor API is not ready until after at least one full app-update
+        # cycle following start_simulation().  Retry here on each frame.
+        if self._deferred_kinematic_init:
+            _MAX_DEFERRED_FRAMES = 60  # give up after ~1 s at 60 fps
+            self._deferred_kinematic_init_frames += 1
+            try:
+                self._ensure_robot_initialized()
+                self._configure_solver()
+                current_joints = self._robot.get_joint_positions()
+                if current_joints is not None:
+                    self._robot.set_joint_positions(current_joints)
+                    self._zero_joint_velocities(len(current_joints))
+                self._sync_kinematic_transforms()
+                # Kinematic enable always starts from the current FK pose. This
+                # avoids chasing a stale marker from the previous jog session.
+                ee_pos, ee_quat, _ = self._get_end_effector_transform()
+                if ee_pos is not None and ee_quat is not None:
+                    self._target_position = ee_pos.copy()
+                    self._target_orientation = ee_quat.copy()
+
+                if self._target_position is not None and self._target_orientation is not None:
+                    self._filtered_target_position = self._target_position.copy()
+                    self._filtered_target_orientation = self._target_orientation.copy()
+                    self._move_ball(self._target_position, self._target_orientation)
+                    self._ball_sync_pending = False
+                    self._holding_setpoint = False
+                    self._hold_requires_orientation = True
+                    self._mark_target_dirty()
+                # Reset IK / calibration state now that solver is configured
+                self._state             = self._STATE_READY if self._use_sim_jacobian else self._STATE_CALIBRATING
+                self._jacobian          = None
+                self._prev_joints       = None
+                self._prev_ee_pos       = None
+                self._calib_probe       = 0
+                self._calib_reading     = False
+                self._calib_base_joints = None
+                self._calib_base_ee     = None
+                self._calib_base_ee_quat = None
+                self._calib_jacobian    = None
+                self._deferred_kinematic_init = False
+                carb.log_info("Jogger: kinematic init complete after "
+                              f"{self._deferred_kinematic_init_frames} frame(s)")
+            except Exception as exc:
+                if self._deferred_kinematic_init_frames >= _MAX_DEFERRED_FRAMES:
+                    carb.log_error(
+                        f"Jogger: kinematic init failed after {_MAX_DEFERRED_FRAMES} frames: {exc}"
+                    )
+                    self._deferred_kinematic_init = False
+                    self.disable()
+                else:
+                    carb.log_info(f"Jogger: kinematic init pending (frame "
+                                  f"{self._deferred_kinematic_init_frames}): {exc}")
+            return  # Either way, skip IK this frame
+
         if not self._robot or not self._robot.handles_initialized:
             return
         if self._target_position is None or self._target_orientation is None:
@@ -1047,12 +1485,12 @@ class JoggerController:
                         if self._lula_retarget_time_since_attempt >= _GLOBAL_IK_RETRY_INTERVAL:
                             self._attempt_lula_retarget(self._target_position, self._target_orientation)
                         if self._lula_hold_action is not None:
-                            self._robot.apply_action(self._lula_hold_action)
+                            self._apply_articulation_action(self._lula_hold_action)
                         return
 
                 if self._lula_hold_action is None and self._lula_retarget_time_since_attempt >= _GLOBAL_IK_RETRY_INTERVAL:
                     if self._attempt_lula_retarget(self._target_position, self._target_orientation):
-                        self._robot.apply_action(self._lula_hold_action)
+                        self._apply_articulation_action(self._lula_hold_action)
                     return
 
             if self._lula_enabled and not self._is_dragging and self._stable_target_time >= _LULA_SETTLE_DELAY:
@@ -1074,7 +1512,7 @@ class JoggerController:
                         )
 
                 if self._lula_hold_action is not None:
-                    self._robot.apply_action(self._lula_hold_action)
+                    self._apply_articulation_action(self._lula_hold_action)
                     return
 
                 # Once the target is stationary, stop nudging with the Jacobian
@@ -1114,7 +1552,7 @@ class JoggerController:
 
         # All joints probed → adopt Jacobian and switch to ready
         if self._calib_probe >= n:
-            self._robot.set_joint_positions(self._calib_base_joints)
+            self._apply_joint_positions(self._calib_base_joints)
             self._jacobian          = self._calib_jacobian
             self._calib_base_joints = None
             self._state             = self._STATE_READY
@@ -1127,8 +1565,7 @@ class JoggerController:
             # the perturbation back within the same step.
             perturbed = self._calib_base_joints.copy()
             perturbed[self._calib_probe] += _CALIB_DELTA
-            self._robot.set_joint_positions(perturbed)
-            self._robot.apply_action(ArticulationAction(joint_positions=perturbed))
+            self._apply_joint_positions(perturbed)
             self._calib_reading = True
         else:
             # Step B: USD has been updated by last step's perturbed joints
@@ -1142,8 +1579,7 @@ class JoggerController:
                     _orientation_error(self._calib_base_ee_quat, new_quat) / _CALIB_DELTA
                 )
             # Restore base joints and advance to next probe
-            self._robot.set_joint_positions(self._calib_base_joints)
-            self._robot.apply_action(ArticulationAction(joint_positions=self._calib_base_joints))
+            self._apply_joint_positions(self._calib_base_joints)
             self._calib_reading = False
             self._calib_probe  += 1
 
@@ -1250,7 +1686,7 @@ class JoggerController:
             self._hold_requires_orientation = True
 
         if pos_error_norm < _MIN_ERROR and rot_error_norm < _MIN_ROT_ERROR:
-            self._robot.apply_action(ArticulationAction(joint_positions=current_joints))
+            self._apply_joint_positions(current_joints)
             self._holding_setpoint = True
             self._hold_requires_orientation = True
             return
@@ -1260,7 +1696,7 @@ class JoggerController:
             and rot_error_norm < _SETTLE_ROT_ERROR
             and joint_vel_norm < _SETTLE_JOINT_VEL
         ):
-            self._robot.apply_action(ArticulationAction(joint_positions=current_joints))
+            self._apply_joint_positions(current_joints)
             self._holding_setpoint = True
             self._hold_requires_orientation = True
             return
@@ -1275,7 +1711,7 @@ class JoggerController:
             and pos_error_norm < _SETTLE_POS_ERROR
             and joint_vel_norm < _SETTLE_JOINT_VEL
         ):
-            self._robot.apply_action(ArticulationAction(joint_positions=current_joints))
+            self._apply_joint_positions(current_joints)
             self._holding_setpoint = True
             self._hold_requires_orientation = False
             return
@@ -1312,10 +1748,7 @@ class JoggerController:
         self._prev_joints = current_joints.copy()
         self._prev_ee_pos = current_ee_pos.copy()
 
-        # apply_action with joint_positions sets the drive targets for smooth
-        # motion; set_joint_positions would teleport joints and the drives
-        # would immediately fight them back within the same step.
-        self._robot.apply_action(ArticulationAction(joint_positions=new_joints))
+        self._apply_joint_positions(new_joints)
 
     # ------------------------------------------------------------------
     # Input callbacks
